@@ -1,0 +1,93 @@
+
+name: Build LiquidVPN APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK and pinned NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+
+      - name: Checkout pinned sing-box engine
+        run: |
+          git clone --depth 1 --branch v1.14.7 https://github.com/SagerNet/sing-box.git "$RUNNER_TEMP/sing-box"
+          git -C "$RUNNER_TEMP/sing-box" rev-parse HEAD
+
+      - name: Set up Go 1.26.11
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.11"
+          cache: false
+
+      - name: Build Android libbox AAR
+        env:
+          ANDROID_NDK_VERSION: 27.2.12479018
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/.android/sdk}}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          export PATH="$(go env GOPATH)/bin:$PATH"
+
+          cd "$RUNNER_TEMP/sing-box"
+          GOMOBILE_MOD="$(awk '$1 == "github.com/sagernet/gomobile" { print $1; exit }' go.mod)"
+          test -n "$GOMOBILE_MOD"
+          go install -v "$GOMOBILE_MOD/cmd/gomobile"
+          go install -v "$GOMOBILE_MOD/cmd/gobind"
+          gomobile init
+
+          mkdir -p "$GITHUB_WORKSPACE/app/libs"
+          gomobile bind -v \
+            -androidapi 26 \
+            -target=android/arm64 \
+            -javapkg=io.nekohasekai \
+            -libname=box \
+            -ldflags="-checklinkname=0 -s -w" \
+            -tags="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api" \
+            -o "$GITHUB_WORKSPACE/app/libs/libbox.aar" \
+            ./experimental/libbox
+
+          test -s "$GITHUB_WORKSPACE/app/libs/libbox.aar"
+          ls -lh "$GITHUB_WORKSPACE/app/libs/libbox.aar"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        run: gradle --no-daemon clean assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiquidVPN-9.0.0-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
